@@ -37,24 +37,59 @@ RU_LABELS = {
 
 # Предмет объявления — по метке в названии, тем же правилом, что в AI Avitolog
 # (app/predmety.py, SUBJECTS в app/zaliv_plan.py): «русск» → русский,
-# «физик» → физика, без метки — математика. Порядок — порядок показа.
+# «физик» → физика, «информат» → информатика, «хими» → химия, без метки —
+# математика. Порядок — порядок показа (по дате первого залива).
 MATH = "Математика"
-SUBJECT_MARKS = {"Русский": "русск", "Физика": "физик"}
-SUBJECTS = [MATH, *SUBJECT_MARKS]
+SUBJECT_MARKS = {"Русский": "русск", "Физика": "физик",
+                 "Информатика": "информат", "Химия": "хими"}
 # Первый залив предмета: подпись «с 18.11» у новых предметов.
 SUBJECT_START = {"Русский": pd.Timestamp("2026-11-18"),
-                 "Физика": pd.Timestamp("2026-11-23")}
+                 "Физика": pd.Timestamp("2026-11-23"),
+                 "Информатика": pd.Timestamp("2026-11-25"),
+                 "Химия": pd.Timestamp("2026-11-25")}
+# С первого залива второго предмета «без метки» уже не значит «математика»
+# (заказ AI Avitolog 27.11.2026): математика — только с «математик» в названии.
+# Строка без названия — объявление, по которому Авито не отдало описание
+# (как правило, удалено к моменту выгрузки): предмет неизвестен.
+# Строка с названием, но без метки — новый предмет, которого ещё нет в
+# SUBJECT_MARKS: страховка, чтобы он не растворился в математике.
+SUBJECT_CHECK_FROM = SUBJECT_START["Русский"]
+MATH_MARK = "математик"
+SUBJECT_NO_TITLE = "Не указан"
+SUBJECT_UNKNOWN = "Не определён"
+SUBJECTS = [MATH, *SUBJECT_MARKS, SUBJECT_UNKNOWN, SUBJECT_NO_TITLE]
+# Предметы с точным определением — без служебных групп.
+REAL_SUBJECTS = [MATH, *SUBJECT_MARKS]
 # Сравнивать предметы честно только на карточках одного возраста: конверсия
 # растёт с возрастом карточки. База AI Avitolog — карточки с 17.11.
 FRESH_FROM = pd.Timestamp("2026-11-17")
 
 
-def subject_of(titles: pd.Series) -> pd.Series:
-    lower = titles.fillna("").astype(str).str.lower()
+def subject_of(titles: pd.Series, dates: pd.Series | None = None) -> pd.Series:
+    """Предмет строки. dates — день строки; без них все строки «старые»."""
+    lower = titles.fillna("").astype(str).str.strip().str.lower()
     out = pd.Series(MATH, index=titles.index)
     for name, mark in SUBJECT_MARKS.items():
         out = out.mask(lower.str.contains(mark, regex=False) & (out == MATH), name)
+    if dates is not None:
+        recent = pd.to_datetime(dates, errors="coerce") >= SUBJECT_CHECK_FROM
+        no_mark = (out == MATH) & ~lower.str.contains(MATH_MARK, regex=False) & recent
+        out = out.mask(no_mark & (lower == ""), SUBJECT_NO_TITLE)
+        out = out.mask(no_mark & (lower != ""), SUBJECT_UNKNOWN)
     return out
+
+
+def published_on(rows: pd.DataFrame, first_seen: pd.DataFrame) -> pd.Series:
+    """Дата публикации строки для режима «Только новые».
+
+    Дата первой публикации из выгрузки, а где её нет (файлы AI Avitolog с
+    21.08.2026 её не содержат) — первый день объявления в статистике.
+    """
+    published = pd.to_datetime(rows.get("first_published"), errors="coerce")
+    if "listing_id" in rows and not first_seen.empty:
+        seen = rows["listing_id"].map(first_seen.set_index("listing_id")["first_seen"])
+        published = published.fillna(pd.to_datetime(seen, errors="coerce"))
+    return pd.Series(published, index=rows.index)
 
 
 # Сегмент — по региону строки (решение руководителя 25.11.2026): в Москве и

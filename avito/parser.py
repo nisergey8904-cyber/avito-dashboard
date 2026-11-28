@@ -117,6 +117,16 @@ def parse_price(value: object) -> float | None:
     return float(digits[0]) if digits else None
 
 
+def _listing_id(value: object) -> str | None:
+    """Номер объявления строкой: 8252047976, 8252047976.0 и «8252047976» — одно."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    text = str(value).strip()
+    if text.endswith(".0") and text[:-2].isdigit():
+        text = text[:-2]
+    return text or None
+
+
 def _to_date(value: object) -> date | None:
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None
@@ -165,6 +175,7 @@ def parse_workbook(source, filename: str = "") -> ParsedDay:
         if col not in df.columns:
             df[col] = None
         df[col] = df[col].astype("object").where(df[col].notna(), None)
+    df["listing_id"] = df["listing_id"].map(_listing_id)
 
     # Пустые хвостовые строки Excel: без региона и без единого показа.
     df = df[df["region"].notna() | (df["impressions"] > 0)].copy()

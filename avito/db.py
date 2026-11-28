@@ -52,6 +52,10 @@ daily_stats = Table(
     Column("stat_date", Date, nullable=False),
     Column("source_file", String(255)),
     Column("imported_at", DateTime, nullable=False),
+    # Номер объявления Авито. Нужен, чтобы узнать первый день объявления в
+    # статистике: файлы AI Avitolog (с 21.08.2026) приходят без даты первой
+    # публикации. В строках, загруженных до 28.11.2026, может быть пустым.
+    Column("listing_id", String(40)),
     Column("region", String(120)),
     Column("city", String(120)),
     Column("address", String(255)),
@@ -320,16 +324,21 @@ def _migrate(engine: Engine) -> None:
     present = set(inspector.get_table_names())
     account_columns = ({c["name"] for c in inspector.get_columns("accounts")}
                        if "accounts" in present else set())
+    daily_columns = ({c["name"] for c in inspector.get_columns("daily_stats")}
+                     if "daily_stats" in present else set())
 
     statements = [f"DROP TABLE IF EXISTS {table}"
                   for table in LEGACY_TABLES if table in present]
+    # IF NOT EXISTS — на случай, если колонку успел добавить параллельный
+    # процесс приложения: SQLite такого синтаксиса не понимает, но там
+    # одновременных запусков не бывает.
+    exists_clause = "IF NOT EXISTS " if engine.dialect.name == "postgresql" else ""
     if "accounts" in present and "avito_id" not in account_columns:
-        # IF NOT EXISTS — на случай, если колонку успел добавить параллельный
-        # процесс приложения: SQLite такого синтаксиса не понимает, но там
-        # одновременных запусков не бывает.
-        exists_clause = "IF NOT EXISTS " if engine.dialect.name == "postgresql" else ""
         statements.append(
             f"ALTER TABLE accounts ADD COLUMN {exists_clause}avito_id VARCHAR(40)")
+    if "daily_stats" in present and "listing_id" not in daily_columns:
+        statements.append(
+            f"ALTER TABLE daily_stats ADD COLUMN {exists_clause}listing_id VARCHAR(40)")
 
     statements += _nan_cleanup(engine, present)
 
@@ -537,6 +546,24 @@ def imported_days(engine: Engine) -> pd.DataFrame:
     if not df.empty:
         df["stat_date"] = pd.to_datetime(df["stat_date"])
         df["imported_at"] = pd.to_datetime(df["imported_at"])
+    return df
+
+
+def first_seen(engine: Engine) -> pd.DataFrame:
+    """Первый день каждого объявления в статистике: listing_id, first_seen.
+
+    Замена даты первой публикации там, где выгрузка её не даёт. Объявление,
+    жившее до начала истории, получает первый день истории — для порога
+    «новых» (17.11.2026) это всё равно «старое».
+    """
+    query = (select(daily_stats.c.listing_id,
+                    func.min(daily_stats.c.stat_date).label("first_seen"))
+             .where(daily_stats.c.listing_id.is_not(None))
+             .group_by(daily_stats.c.listing_id))
+    with engine.connect() as conn:
+        df = pd.DataFrame(conn.execute(query).mappings().all(),
+                          columns=["listing_id", "first_seen"])
+    df["first_seen"] = pd.to_datetime(df["first_seen"])
     return df
 
 

@@ -44,6 +44,11 @@ def cached_daily(_engine, version: int, start: date, end: date) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=300, show_spinner=False)
+def cached_first_seen(_engine, version: int) -> pd.DataFrame:
+    return db.first_seen(_engine)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def cached_bounds(_engine, version: int) -> tuple[date, date] | None:
     return db.date_bounds(_engine)
 

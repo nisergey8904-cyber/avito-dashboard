@@ -21,6 +21,7 @@ from avito.ui.avitolog import (
 from avito.ui.common import (
     DASH, PALETTE, bump_data_version, cached_bounds, cached_calls,
     cached_contract, cached_contract_bounds, cached_cpl_targets, cached_daily,
+    cached_first_seen,
     data_version, fmt_int, fmt_money, fmt_pct,
 )
 
@@ -142,7 +143,11 @@ def _filters(rows: pd.DataFrame,
         chosen_subjects = st.multiselect(
             "Предметы", subjects, placeholder="Все предметы",
             help="Предмет — по названию объявления: «русск» — русский, "
-                 "«физик» — физика, остальное — математика.")
+                 "«физик» — физика, «информат» — информатика, «хими» — химия, "
+                 "«математик» — математика. С 18.11 строка без названия "
+                 "(Авито не отдало описание, обычно объявление удалено) — "
+                 "«Не указан», с названием без метки — «Не определён». "
+                 "До 18.11 всё без метки — математика.")
     with segment_cell:
         chosen_segment = st.selectbox(
             "Сегмент", [SEGMENT_ALL, metrics.SEG_MSK, metrics.SEG_REGIONS],
@@ -545,8 +550,10 @@ def dashboard_page(engine) -> None:
         return
     if not rows.empty:
         rows[["region", "city"]] = rows[["region", "city"]].fillna(NO_GEO)
-        rows["subject"] = metrics.subject_of(rows["title"])
+        rows["subject"] = metrics.subject_of(rows["title"], rows["stat_date"])
         rows["segment"] = metrics.segment_of(rows["region"], NO_GEO)
+        rows["published"] = metrics.published_on(
+            rows, cached_first_seen(engine, version))
 
     chosen_accounts, chosen_regions, chosen_subjects, chosen_segment = _filters(
         rows, contract_accounts)
@@ -632,7 +639,11 @@ def _listing_overview(filtered: pd.DataFrame, calls_accounts: pd.DataFrame,
         _account_comparison_summary(filtered)
 
 
-SUBJECT_COLORS = {metrics.MATH: PALETTE[0], "Русский": PALETTE[2], "Физика": PALETTE[1]}
+SUBJECT_COLORS = {metrics.MATH: PALETTE[0], "Русский": PALETTE[2], "Физика": PALETTE[1],
+                  "Информатика": PALETTE[4], "Химия": PALETTE[5],
+                  metrics.SUBJECT_UNKNOWN: "#9AA3B2", metrics.SUBJECT_NO_TITLE: "#C9CED6"}
+NEW_SUBJECTS_TOTAL = "Новые предметы вместе"
+NEW_SUBJECTS_COLOR = "#5B6472"
 SUBJECT_ALL = "Все карточки"
 SUBJECT_FRESH = f"Только новые (с {metrics.FRESH_FROM:%d.%m})"
 
@@ -653,6 +664,29 @@ def _subject_frame(rows: pd.DataFrame, by: list[str]) -> pd.DataFrame:
     return agg.sort_values("subject", key=lambda s: s.map(order))
 
 
+def _subject_card(cell, row: dict, total: float, new_names: list[str]) -> None:
+    name = row["subject"]
+    since = metrics.SUBJECT_START.get(name)
+    if name == NEW_SUBJECTS_TOTAL:
+        color, extra = NEW_SUBJECTS_COLOR, " · " + ", ".join(n.lower() for n in new_names)
+    else:
+        color = SUBJECT_COLORS.get(name, PALETTE[3])
+        extra = f" · с {since:%d.%m}" if since is not None else ""
+    with cell.container(border=True):
+        st.markdown(
+            f"<span style='color:{color}'>●</span> "
+            f"**{name}** · {fmt_int(row['listings_per_day'])} объявл. в день{extra}",
+            unsafe_allow_html=True)
+        share = row["contacts"] / total if total else None
+        st.metric(f"Контакты · {fmt_pct(share, 0)} всех", fmt_int(row["contacts"]))
+        st.markdown(
+            f"**{fmt_money(row['cost_per_contact'])}** за контакт · "
+            f"расход {fmt_money(row['spend_total'])}  \n"
+            f"Просмотры {fmt_int(row['views'])} · просмотр → контакт "
+            f"{fmt_pct(row['cr_views_contacts'])}  \n"
+            f"{_per_hundred(row['per_hundred'])} контакта на 100 объявл. в день")
+
+
 def _subjects(rows: pd.DataFrame) -> None:
     """Карточка на предмет: сколько контактов, почём и с какой отдачей."""
     present = set(rows["subject"].unique())
@@ -667,38 +701,47 @@ def _subjects(rows: pd.DataFrame) -> None:
                            key="subject_mode")
     data = rows
     if mode == SUBJECT_FRESH:
-        published = pd.to_datetime(rows["first_published"], errors="coerce")
-        data = rows[published >= metrics.FRESH_FROM]
+        data = rows[rows["published"] >= metrics.FRESH_FROM]
         if data.empty:
             st.info(f"Объявлений, впервые опубликованных с "
                     f"{metrics.FRESH_FROM:%d.%m.%Y}, в выбранном периоде нет "
-                    "(или в выгрузках не заполнена дата первой публикации).")
+                    "(или по этим строкам нет ни даты первой публикации, ни "
+                    "номера объявления).")
             return
 
     agg = _subject_frame(data, ["subject"])
     total = agg["contacts"].sum()
-    for cell, row in zip(st.columns(len(agg)), agg.to_dict("records")):
-        name = row["subject"]
-        since = metrics.SUBJECT_START.get(name)
-        with cell.container(border=True):
-            st.markdown(
-                f"<span style='color:{SUBJECT_COLORS.get(name, PALETTE[3])}'>●</span> "
-                f"**{name}** · {fmt_int(row['listings_per_day'])} объявл. в день"
-                + (f" · с {since:%d.%m}" if since is not None else ""),
-                unsafe_allow_html=True)
-            share = row["contacts"] / total if total else None
-            st.metric(f"Контакты · {fmt_pct(share, 0)} всех", fmt_int(row["contacts"]))
-            st.markdown(
-                f"**{fmt_money(row['cost_per_contact'])}** за контакт  \n"
-                f"Просмотр → контакт {fmt_pct(row['cr_views_contacts'])} · "
-                f"{_per_hundred(row['per_hundred'])} на 100 объявл. в день")
+    records = {row["subject"]: row for row in agg.to_dict("records")}
+    new_names = [name for name in metrics.SUBJECT_MARKS if name in records]
+
+    # Верхний ряд — то, как сравнивает руководитель: математика против всех
+    # новых предметов вместе. Нижний — каждый новый предмет и служебные группы.
+    top = [records[metrics.MATH]] if metrics.MATH in records else []
+    if new_names:
+        new_rows = data[data["subject"].isin(new_names)].assign(subject=NEW_SUBJECTS_TOTAL)
+        top.append(_subject_frame(new_rows, ["subject"]).iloc[0].to_dict())
+    bottom = [records[name] for name in metrics.SUBJECTS
+              if name in records and name != metrics.MATH]
+    for row_items in (top, bottom):
+        if row_items:
+            for cell, row in zip(st.columns(len(row_items)), row_items):
+                _subject_card(cell, row, total, new_names)
 
     note = ("Новые карточки дают меньше контактов, чем старые, а математика в "
             "среднем старше. Сравнивать предметы честно в режиме "
             f"«{SUBJECT_FRESH}» — по дате первой публикации.")
     if mode == SUBJECT_FRESH:
         note = (f"Только объявления, впервые опубликованные с "
-                f"{metrics.FRESH_FROM:%d.%m.%Y}: так предметы одного возраста.")
+                f"{metrics.FRESH_FROM:%d.%m.%Y}: так предметы одного возраста. "
+                "Дата — из выгрузки, а где её нет — первый день объявления "
+                "в статистике. Строки без номера объявления сюда не попадают.")
+    if metrics.SUBJECT_NO_TITLE in records:
+        note += (f" «{metrics.SUBJECT_NO_TITLE}» — строки без названия: Авито не "
+                 "отдало описание объявления (обычно оно удалено к выгрузке), "
+                 "предмет по ним неизвестен, в «Новые предметы вместе» они не входят.")
+    if metrics.SUBJECT_UNKNOWN in records:
+        note += (f" «{metrics.SUBJECT_UNKNOWN}» — в названии нет метки ни одного "
+                 "предмета: похоже на новый предмет, которого дашборд ещё не знает.")
     st.caption(note)
 
     with st.expander("Аккаунт × предмет"):
